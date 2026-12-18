@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>เกมขนส่งทั่วไทย</title>
+  <script src="/socket.io/socket.io.js"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 850px; margin: 24px auto; padding: 0 16px; background: #f4f7fb; color: #172033; }
+    .card { background: white; padding: 18px; margin: 14px 0; border-radius: 12px; box-shadow: 0 2px 10px #0001; }
+    input, select, button { font: inherit; padding: 10px; margin: 5px 0; border: 1px solid #ccd3df; border-radius: 8px; }
+    button { cursor: pointer; background: #155eef; color: white; border: 0; }
+    button:disabled { background: #9aa6b2; cursor: not-allowed; }
+    label { display: block; margin-top: 10px; }
+    img { max-width: 220px; display: block; }
+    .muted { color: #667085; }
+    .hidden { display: none; }
+    li { margin: 6px 0; }
+  </style>
+</head>
+<body>
+  <h1>เกมขนส่งทั่วไทย</h1>
+  <p class="muted">เลือกประเภทรถและเส้นทางให้เหมาะกับสินค้า เวลา และค่าใช้จ่าย</p>
+
+  <section id="entry" class="card">
+    <label>ชื่อผู้เล่น <input id="playerName" maxlength="24" placeholder="ใส่ชื่อ"></label>
+    <button id="createBtn">สร้างห้อง (เจ้าของห้อง)</button>
+    <hr>
+    <label>รหัสห้อง <input id="roomCode" maxlength="6" placeholder="เช่น A1B2C3"></label>
+    <button id="joinBtn">เข้าร่วมห้อง</button>
+  </section>
+
+  <section id="game" class="hidden">
+    <div class="card">
+      <h2>ห้อง <span id="codeText"></span></h2>
+      <div id="qrArea"></div>
+      <h3>ผู้เล่น</h3>
+      <ol id="players"></ol>
+      <button id="startBtn" class="hidden">เริ่มเกม</button>
+    </div>
+
+    <div id="challengeArea" class="card hidden"></div>
+    <div id="resultsArea" class="card hidden"></div>
+    <p id="message"></p>
+  </section>
+
+<script>
+const socket = io();
+let roomCode = "";
+let isHost = false;
+let currentRoom = null;
+
+const $ = id => document.getElementById(id);
+const nameInput = $("playerName");
+
+function showMessage(text) { $("message").textContent = text; }
+
+function enterRoom(code, host) {
+  roomCode = code;
+  isHost = host;
+  $("entry").classList.add("hidden");
+  $("game").classList.remove("hidden");
+  $("codeText").textContent = code;
+  $("qrArea").innerHTML = `<p>สแกน QR Code เพื่อเข้าร่วมห้อง</p><img alt="QR Code เข้าร่วมห้อง" src="/api/qr/${code}">`;
+}
+
+$("createBtn").onclick = () => {
+  socket.emit("room:create", { name: nameInput.value.trim() || "ผู้จัดเกม" }, response => {
+    if (!response.ok) return showMessage(response.error);
+    enterRoom(response.code, true);
+  });
+};
+
+$("joinBtn").onclick = () => {
+  const code = $("roomCode").value.trim().toUpperCase();
+  socket.emit("room:join", { code, name: nameInput.value.trim() || "ผู้เล่น" }, response => {
+    if (!response.ok) return showMessage(response.error);
+    enterRoom(response.code, false);
+  });
+};
+
+$("startBtn").onclick = () => {
+  socket.emit("game:start", { code: roomCode }, response => {
+    if (!response.ok) showMessage(response.error);
+  });
+};
+
+function renderRoom(room) {
+  currentRoom = room;
+  $("players").innerHTML = room.players
+    .map(p => `<li>${escapeHtml(p.name)} ${p.submitted ? "— ส่งคำตอบแล้ว" : ""}</li>`).join("");
+
+  $("startBtn").classList.toggle("hidden", !(isHost && room.status === "lobby"));
+  $("challengeArea").classList.toggle("hidden", room.status === "lobby");
+  $("resultsArea").classList.toggle("hidden", !room.lastResults || room.lastResults.length === 0);
+
+  if (room.status === "playing" && room.challenge) renderChallenge(room);
+  if (room.status === "finished") renderFinal(room);
+  else if (room.lastResults?.length) renderRoundResults(room);
+}
+
+function renderChallenge(room) {
+  const c = room.challenge;
+  const me = room.players.find(p => p.id === socket.id);
+  const alreadySent = me?.submitted;
+
+  $("challengeArea").innerHTML = `
+    <h2>${escapeHtml(c.title)}</h2>
+    <p><b>เส้นทาง:</b> ${escapeHtml(c.from)} → ${escapeHtml(c.to)}</p>
+    <p><b>สินค้า:</b> ${escapeHtml(c.cargo)} | <b>น้ำหนัก:</b> ${c.weight.toLocaleString()} กก.</p>
+    <p><b>กำหนดเวลา:</b> ${c.deadline} ชั่วโมง</p>
+    <p><b>ราคาดีเซลตั้งต้น:</b> 38.64 บาท/ลิตร (ปรับได้ใน server.js)</p>
+    <label>เลือกรถ
+      <select id="vehicle">
+        <option value="pickup">รถกระบะ — รับน้ำหนักได้ 800 กก.</option>
+        <option value="truck4">รถบรรทุก 4 ล้อ — รับน้ำหนักได้ 3,000 กก.</option>
+        <option value="truck6">รถบรรทุก 6 ล้อ — รับน้ำหนักได้ 8,000 กก.</option>
+      </select>
+    </label>
+    <label>เลือกเส้นทาง
+      <select id="route">
+        ${c.routes.map(r => `<option value="${r.id}">${escapeHtml(r.name)} — ${r.distance} กม. — ค่าทางด่วน ${r.toll} บาท</option>`).join("")}
+      </select>
+    </label>
+    <button id="submitBtn" ${alreadySent ? "disabled" : ""}>ส่งคำตอบ</button>
+    <p class="muted">รถบรรทุกน้ำหนักเกินจะได้รับโทษคะแนน ส่วนการมาสายมีค่าปรับจำลอง 500 บาท</p>
+  `;
+
+  $("submitBtn").onclick = () => {
+    socket.emit("game:submit", {
+      code: roomCode,
+      vehicleId: $("vehicle").value,
+      routeId: $("route").value
+    }, response => {
+      if (!response.ok) return showMessage(response.error);
+      showMessage(`ส่งคำตอบแล้ว: ใช้เวลา ${response.result.minutes} นาที ค่าใช้จ่าย ${response.result.totalCost.toLocaleString()} บาท`);
+      $("submitBtn").disabled = true;
+    });
+  };
+}
+
+function renderRoundResults(room) {
+  const allSubmitted = room.players.every(p => p.submitted);
+  $("resultsArea").innerHTML = `
+    <h3>ผลรอบนี้</h3>
+    <ol>${room.lastResults.map(r =>
+      `<li>${escapeHtml(r.name)} — ${r.minutes} นาที, ${r.totalCost.toLocaleString()} บาท, คะแนน ${r.score}</li>`
+    ).join("")}</ol>
+    ${isHost ? `<button id="nextBtn" ${allSubmitted ? "" : "disabled"}>${room.roundIndex === 4 ? "ดูผลรวม" : "ไปโจทย์ถัดไป"}</button>` : "<p>รอเจ้าของห้องไปโจทย์ถัดไป</p>"}
+  `;
+  const nextBtn = $("nextBtn");
+  if (nextBtn) nextBtn.onclick = () => socket.emit("game:next", { code: roomCode }, response => {
+    if (!response.ok) showMessage(response.error);
+  });
+}
+
+function renderFinal(room) {
+  $("challengeArea").classList.add("hidden");
+  $("resultsArea").classList.remove("hidden");
+  $("resultsArea").innerHTML = `
+    <h2>สรุปผลการแข่งขัน</h2>
+    <p>ผู้ชนะคือผู้ที่มีคะแนนรวมต่ำที่สุด โดยคิดจากค่าใช้จ่ายและเวลาที่ใช้</p>
+    <ol>${(room.lastResults || []).map(r =>
+      `<li>${escapeHtml(r.name)} — คะแนน ${r.totalScore}, ค่าใช้จ่ายรวม ${r.totalCost.toLocaleString()} บาท, เวลา ${r.totalMinutes} นาที</li>`
+    ).join("")}</ol>
+  `;
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, ch => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[ch]));
+}
+
+socket.on("room:update", renderRoom);
+
+// รองรับเปิดลิงก์จาก QR Code แล้วกรอกรหัสห้องให้อัตโนมัติ
+const queryRoom = new URLSearchParams(location.search).get("room");
+if (queryRoom) $("roomCode").value = queryRoom;
+</script>
+</body>
+</html>
